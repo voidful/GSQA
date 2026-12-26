@@ -1,147 +1,170 @@
+"""Score spoken-QA transcripts locally. Only --nmsqa uses Hugging Face."""
+
+import argparse
+from collections import Counter
 import json
-import os
+from pathlib import Path
+import re
+import string
+import unicodedata
 
-from datasets import load_dataset
+
+def normalize_text(text, mode="english"):
+    if mode == "literal":
+        return text
+    if mode == "chars":
+        return "".join(c for c in text.casefold()
+                       if not c.isspace() and not unicodedata.category(c).startswith("P"))
+    if mode != "english":
+        raise ValueError(f"Unknown mode {mode}")
+    words = text.lower().translate(str.maketrans("", "", string.punctuation))
+    return " ".join(re.sub(r"\b(a|an|the)\b", " ", words).split())
 
 
-def normalize_text(s):
-    import re
-    import string
+def overlap(prediction, target):
+    """Multiset F1. Each reference occurrence can match at most one occurrence."""
+    size = len(prediction) + len(target)
+    if not size:
+        return 1.0
+    hits = sum((Counter(prediction) & Counter(target)).values())
+    return 2 * hits / size
 
-    def remove_articles(text):
-        regex = re.compile(r"\b(a|an|the)\b", re.UNICODE)
-        return re.sub(regex, " ", text)
 
-    def white_space_fix(text):
-        return " ".join(text.split())
-
-    def remove_punc(text):
-        exclude = set(string.punctuation)
-        return "".join(ch for ch in text if ch not in exclude)
-
-    def lower(text):
-        return text.lower()
-
-    return white_space_fix(remove_articles(remove_punc(lower(s))))
+def paired(pred, gt):
+    if len(pred) != len(gt) or not len(pred):
+        raise ValueError(f"Expected matching nonempty lists, got {len(pred)} and {len(gt)}")
+    return zip(pred, gt)
 
 
 def exact_match(pred, gt):
-    correct = 0
-    assert len(pred) == len(gt)
-    for i in range(len(pred)):
-        pred[i] = normalize_text(pred[i])
-        gt[i] = normalize_text(gt[i])
-    for i in range(len(pred)):
-        correct += pred[i] == gt[i]
-    return 100 * correct / len(pred)
+    return 100 * sum(normalize_text(p) == normalize_text(g) for p, g in paired(pred, gt)) / len(pred)
 
 
 def compute_f1_score(pred, gt):
-    f1 = 0
-    assert len(pred) == len(gt)
-    for i in range(len(pred)):
-        if not isinstance(pred[i], list):
-            pred[i] = normalize_text(pred[i]).split()
-        if not isinstance(gt[i], list):
-            gt[i] = normalize_text(gt[i]).split()
-        common_token = set(pred[i]) & set(gt[i])
-        if len(common_token) == 0:
-            f1 += 0
-            continue
-        prec = len(common_token) / len(pred[i])
-        rec = len(common_token) / len(gt[i])
-        f1 += 2 * prec * rec / (prec + rec)
-    return 100 * f1 / len(pred)
+    def tokens(value):
+        return value if isinstance(value, list) else normalize_text(value).split()
+
+    return 100 * sum(overlap(tokens(p), tokens(g)) for p, g in paired(pred, gt)) / len(pred)
 
 
-dataset = load_dataset("voidful/NMSQA-CODE")
-train_set, dev_set = dataset["train"], dataset["dev"]
-train_text_gt, dev_text_gt = [], []
+def read_rows(path):
+    rows = json.loads(path.read_text(encoding="utf-8-sig"))
+    if not isinstance(rows, list) or not rows:
+        raise ValueError(f"{path}: expected a nonempty JSON array")
+    for number, row in enumerate(rows, 1):
+        if not isinstance(row, dict):
+            raise ValueError(f"{path}: row {number} must be an object")
+    return rows
 
-for i in range(len(train_set)):
-    if len(train_text_gt) == 10000:
-        break
-    if train_set[i]["hubert_100_answer_unit"] != "":
-        train_text_gt.append(train_set[i]["answers"]["text"][0])
 
-for i in range(len(dev_set)):
-    if dev_set[i]["hubert_100_answer_unit"] != "":
-        dev_text_gt.append(dev_set[i]["answers"]["text"][0])
+def index_rows(rows, field):
+    indexed = {}
+    for number, row in enumerate(rows, 1):
+        key = row.get("id")
+        if not isinstance(key, str) or not key.strip():
+            raise ValueError(f"{field} row {number}: supply a nonempty string id")
+        if key in indexed:
+            raise ValueError(f"{field} row {number}: duplicate id {key!r}")
+        if field not in row:
+            raise ValueError(f"{field} row {number}: missing {field}")
+        indexed[key] = row[field]
+    return indexed
 
-hubert_train_pred, hubert_train_gt, hubert_dev_pred, hubert_dev_gt = [], [], [], []
-with open(os.path.join("hubert_train_pred.json"), "r") as f:
-    all_train = json.load(f)
-    for item in all_train:
-        hubert_train_pred.append(item["pred"])
-        hubert_train_gt.append(item["gt"])
-with open(os.path.join("hubert_dev_pred.json"), "r") as f:
-    all_dev = json.load(f)
-    for item in all_dev:
-        hubert_dev_pred.append(item["pred"])
-        hubert_dev_gt.append(item["gt"])
 
-print("HuBERT Unit EM on dev set: ", exact_match(hubert_dev_pred,
-                                                 hubert_dev_gt))
-print("HuBERT Unit EM on train set: ",
-      exact_match(hubert_train_pred, hubert_train_gt))
+def join_answers(rows, reference_rows):
+    predictions = index_rows(rows, "pred")
+    answers = index_rows(reference_rows, "gt")
+    if predictions.keys() != answers.keys():
+        missing = sorted(answers.keys() - predictions.keys())
+        extra = sorted(predictions.keys() - answers.keys())
+        raise ValueError(f"Unmatched IDs. Missing predictions {missing[:5]}, extra predictions {extra[:5]}")
+    return [{"id": key, "pred": pred, "gt": answers[key]} for key, pred in predictions.items()]
 
-print("HuBERT Text EM on dev set: ", exact_match(hubert_dev_pred, dev_text_gt))
-print("HuBERT Text EM on train set: ",
-      exact_match(hubert_train_pred, train_text_gt))
 
-print("HuBERT GT EM on dev set: ", exact_match(hubert_dev_gt, dev_text_gt))
-print("HuBERT GT EM on train set: ", exact_match(hubert_train_gt,
-                                                 train_text_gt))
+def score(rows, mode="english", details=False):
+    if not rows:
+        raise ValueError("No examples to score")
+    if any("id" in row for row in rows):
+        index_rows(rows, "pred")
+    scores = []
+    counts = Counter()
+    for n, row in enumerate(rows, 1):
+        pred, gt = row.get("pred"), row.get("gt")
+        refs = gt if isinstance(gt, list) else [gt]
+        if not isinstance(pred, str):
+            raise ValueError(f"Row {n}: expected a string pred (use \"\" for no answer)")
+        if not refs or not all(isinstance(answer, str) for answer in refs):
+            raise ValueError(f"Row {n}: gt must be a string or a nonempty list of strings")
+        p = normalize_text(pred, mode)
+        normalized = [normalize_text(ref, mode) for ref in refs]
+        units = list if mode == "chars" else str.split
+        best = max(overlap(units(p), units(g)) for g in normalized)
+        counts["raw_exact_match"] += pred in refs
+        counts["exact_match"] += p in normalized
+        counts["f1"] += best
+        counts["empty"] += not pred.strip()
+        if details:
+            scores.append({"id": row.get("id", n), "raw_exact": pred in refs,
+                           "exact": p in normalized, "f1": 100 * best})
+    result = {"mode": mode, "count": len(rows), "empty_predictions": counts["empty"]}
+    for key in ("raw_exact_match", "exact_match", "f1"):
+        result[key] = 100 * counts[key] / len(rows)
+    if details:
+        result["items"] = scores
+    return result
 
-print(
-    "HuBERT Unit F1-score on dev set: ",
-    compute_f1_score(hubert_dev_pred, hubert_dev_gt),
-)
-print(
-    "HuBERT Unit F1-score on train set: ",
-    compute_f1_score(hubert_train_pred, hubert_train_gt),
-)
 
-print("HuBERT Text F1-score on dev set: ",
-      compute_f1_score(hubert_dev_pred, dev_text_gt))
-print(
-    "HuBERT Text F1-score on train set: ",
-    compute_f1_score(hubert_train_pred, train_text_gt),
-)
+def nmsqa():
+    """Original HuBERT comparisons against first reference in dataset order."""
+    from datasets import load_dataset
 
-print("HuBERT GT F1-score on dev set: ",
-      compute_f1_score(hubert_dev_gt, dev_text_gt))
-print(
-    "HuBERT GT F1-score on train set: ",
-    compute_f1_score(hubert_train_gt, train_text_gt),
-)
+    data = load_dataset("voidful/NMSQA-CODE")
+    for split in ("dev", "train"):
+        text = []
+        for item in data[split]:
+            if item["hubert_100_answer_unit"] != "":
+                text.append(item["answers"]["text"][0])
+            if split == "train" and len(text) == 10000:
+                break
+        rows = read_rows(Path(f"hubert_{split}_pred.json"))
+        pred = [row["pred"] for row in rows]
+        truth = [row["gt"] for row in rows]
+        for name, left, right in (("Unit", pred, truth), ("Text", pred, text), ("GT", truth, text)):
+            print(f"HuBERT {name} EM on {split} set: {exact_match(left, right)}")
+            print(f"HuBERT {name} F1-score on {split} set: {compute_f1_score(left, right)}")
 
-# mhubert_train_pred, mhubert_train_gt, mhubert_dev_pred, mhubert_dev_gt = [], [], [], []
-# with open(os.path.join("train_dev_pred", "mhubert_train_pred.json"), "r") as f:
-#     all_train = json.load(f)
-#     for item in all_train:
-#         mhubert_train_pred.append(item['pred'])
-#         mhubert_train_gt.append(item['gt'])
-# with open(os.path.join("train_dev_pred", "mhubert_dev_pred.json"), "r") as f:
-#     all_dev = json.load(f)
-#     for item in all_dev:
-#         mhubert_dev_pred.append(item['pred'])
-#         mhubert_dev_gt.append(item['gt'])
 
-# print("mHuBERT Unit EM on dev set: ", exact_match(mhubert_dev_pred, mhubert_dev_gt))
-# print("mHuBERT Unit EM on train set: ", exact_match(mhubert_train_pred, mhubert_train_gt))
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("file", type=Path, nargs="?", help="JSON array of {pred, gt} or {id, pred} with --references")
+    parser.add_argument("--references", type=Path, help="Separate JSON array of {id, gt}, matched by string id")
+    parser.add_argument("--mode", choices=("english", "chars", "literal"), default="english",
+                        help="English QA normalization (default), Unicode characters, or unmodified EM")
+    parser.add_argument("--json", action="store_true", help="Print JSON instead of a summary")
+    parser.add_argument("--details", action="store_true", help="Include per-answer scores, without text")
+    parser.add_argument("--nmsqa", action="store_true", help="Run the original train/dev HuBERT comparisons")
+    args = parser.parse_args()
+    try:
+        if args.nmsqa:
+            if args.file or args.references or args.mode != "english" or args.json or args.details:
+                parser.error("Use --nmsqa by itself")
+            return nmsqa()
+        if args.file is None:
+            parser.error("Pass a JSON file, e.g. examples/answers.json --mode chars")
+        rows = read_rows(args.file)
+        if args.references:
+            rows = join_answers(rows, read_rows(args.references))
+        result = score(rows, args.mode, args.details)
+    except (ValueError, OSError, ImportError, KeyError) as exc:
+        parser.error(str(exc))
+    if args.json:
+        print(json.dumps(result, ensure_ascii=False))
+    else:
+        print(f"{result['count']} items ({result['empty_predictions']} blank predictions), mode={args.mode}")
+        print(f"Raw EM {result['raw_exact_match']:.2f}%  EM {result['exact_match']:.2f}%  F1 {result['f1']:.2f}%")
+        for item in result.get("items", []):
+            print(json.dumps(item, ensure_ascii=False))
 
-# print("mHuBERT Text EM on dev set: ", exact_match(mhubert_dev_pred, dev_text_gt))
-# print("mHuBERT Text EM on train set: ", exact_match(mhubert_train_pred, train_text_gt))
 
-# print("mHuBERT GT EM on dev set: ", exact_match(mhubert_dev_gt, dev_text_gt))
-# print("mHuBERT GT EM on train set: ", exact_match(mhubert_train_gt, train_text_gt))
-
-# print("mHuBERT Unit F1-score on dev set: ", compute_f1_score(mhubert_dev_pred, mhubert_dev_gt))
-# print("mHuBERT Unit F1-score on train set: ", compute_f1_score(mhubert_train_pred, mhubert_train_gt))
-
-# print("mHuBERT Text F1-score on dev set: ", compute_f1_score(mhubert_dev_pred, dev_text_gt))
-# print("mHuBERT Text F1-score on train set: ", compute_f1_score(mhubert_train_pred, train_text_gt))
-
-# print("mHuBERT GT F1-score on dev set: ", compute_f1_score(mhubert_dev_gt, dev_text_gt))
-# print("mHuBERT GT F1-score on train set: ", compute_f1_score(mhubert_train_gt, train_text_gt))
+if __name__ == "__main__":
+    main()
