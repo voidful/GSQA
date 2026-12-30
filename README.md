@@ -1,5 +1,7 @@
 # GSQA
 
+[Examples](examples) · [Dependencies](requirements.txt)
+
 ## Score a batch of transcribed answers
 
 Already have reference and predicted **text**? Use Python 3.9+ and the
